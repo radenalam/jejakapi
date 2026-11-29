@@ -103,11 +103,11 @@ func (c *Collector) Middleware() fiber.Handler {
 		// Capture request body (disamarkan & dibatasi ukurannya)
 		requestBody := sanitizeBody(ctx.Body(), maxBodySize, redactedBodyFields)
 
-		// Capture request headers
+		// Capture request headers (clone strings because Fiber reuses buffers after handler returns)
 		requestHeaders := make(map[string]interface{})
 		for key, values := range ctx.GetReqHeaders() {
 			if len(values) > 0 {
-				requestHeaders[key] = values[0]
+				requestHeaders[strings.Clone(key)] = strings.Clone(values[0])
 			}
 		}
 		requestHeaders = redactHeaders(requestHeaders, redactedHeaders)
@@ -138,8 +138,8 @@ func (c *Collector) Middleware() fiber.Handler {
 
 		logEntry := RequestLog{
 			ID:              uuid.New(),
-			Method:          ctx.Method(),
-			URL:             ctx.OriginalURL(),
+			Method:          strings.Clone(ctx.Method()),
+			URL:             strings.Clone(ctx.OriginalURL()),
 			Headers:         JSON(requestHeaders),
 			Body:            requestBody,
 			StatusCode:      ctx.Response().StatusCode(),
@@ -147,8 +147,8 @@ func (c *Collector) Middleware() fiber.Handler {
 			ResponseBody:    responseBody,
 			SQLQueries:      sqlQueriesJSON,
 			Duration:        duration,
-			IP:              ctx.IP(),
-			UserAgent:       ctx.Get("User-Agent"),
+			IP:              strings.Clone(ctx.IP()),
+			UserAgent:       strings.Clone(ctx.Get("User-Agent")),
 			CreatedAt:       time.Now(),
 		}
 
