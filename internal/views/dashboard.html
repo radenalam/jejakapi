@@ -180,6 +180,15 @@
         }
       }
 
+      function escapeHtml(value) {
+        return String(value ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
       function formatJSON(str) {
         try {
           return JSON.stringify(JSON.parse(str), null, 2);
@@ -239,8 +248,7 @@
       }
 
       function toggleLogDetails(id) {
-        // window.open("/jejakapi/logs/" + id, "_blank"); // Open detail in new window/tab
-        window.location.href = "/jejakapi/logs/" + id; // redirect to detail page
+        window.location.href = "/jejakapi/logs/" + encodeURIComponent(id);
       }
 
       async function loadLogs(page = 1) {
@@ -248,7 +256,20 @@
           const response = await fetch(
             "/jejakapi/api/logs?page=" + page + "&limit=" + logsPerPage
           );
+          if (!response.ok) {
+            throw new Error("HTTP " + response.status);
+          }
           const data = await response.json();
+
+          if (typeof data.enabled === "boolean") {
+            isMonitoringEnabled = data.enabled;
+            updateToggleIcon();
+            if (isMonitoringEnabled) {
+              if (!autoRefreshInterval) startAutoRefresh();
+            } else {
+              stopAutoRefresh();
+            }
+          }
 
           let html = "";
 
@@ -256,31 +277,27 @@
             data.logs.forEach((log) => {
               const statusClass = getStatusClass(log.status_code);
               const methodClass = getMethodClass(log.method);
+              const safeId = escapeHtml(log.id);
+              const safeMethod = escapeHtml(log.method);
+              const safeUrl = escapeHtml(log.url);
+              const safeStatus = escapeHtml(log.status_code);
 
               html += `
-                <div class="bg-dark-surface border border-dark-border rounded-lg overflow-hidden hover:bg-slate-700 transition-colors duration-200 cursor-pointer" onclick="toggleLogDetails('${
-                  log.id
-                }')">
+                <div class="bg-dark-surface border border-dark-border rounded-lg overflow-hidden hover:bg-slate-700 transition-colors duration-200 cursor-pointer" data-log-id="${safeId}" onclick="toggleLogDetails(this.dataset.logId)">
                   <div class="p-4">
                     <div class="flex items-center justify-between">
                       <div class="flex items-center space-x-3">
-                        <span class="${methodClass} text-white px-2 py-1 rounded text-xs font-bold">${
-                log.method
-              }</span>
-                        <span class="text-gray-300 font-mono text-sm">${
-                          log.url
-                        }</span>
+                        <span class="${methodClass} text-white px-2 py-1 rounded text-xs font-bold">${safeMethod}</span>
+                        <span class="text-gray-300 font-mono text-sm">${safeUrl}</span>
                       </div>
                       <div class="flex items-center space-x-3 text-sm">
-                        <span class="${statusClass} text-white px-2 py-1 rounded text-xs font-bold">${
-                log.status_code
-              }</span>
-                        <span class="text-gray-400">${formatDuration(
+                        <span class="${statusClass} text-white px-2 py-1 rounded text-xs font-bold">${safeStatus}</span>
+                        <span class="text-gray-400">${escapeHtml(formatDuration(
                           log.duration
-                        )}</span>
-                        <span class="text-gray-500">${formatTimestamp(
+                        ))}</span>
+                        <span class="text-gray-500">${escapeHtml(formatTimestamp(
                           log.created_at
-                        )}</span>
+                        ))}</span>
                         <svg class="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-1M7 7l10 10M17 7v4"></path>
                         </svg>
@@ -320,7 +337,7 @@
           document.getElementById("logs-container").innerHTML = `
             <div class="text-center py-16">
               <div class="text-red-400 text-lg">Error loading logs</div>
-              <p class="text-gray-500 mt-2">${error.message}</p>
+              <p class="text-gray-500 mt-2">${escapeHtml(error.message)}</p>
             </div>
           `;
         }
@@ -329,7 +346,10 @@
       async function clearLogs() {
         if (confirm("Are you sure you want to clear all logs?")) {
           try {
-            await fetch("/jejakapi/api/logs", { method: "DELETE" });
+            const response = await fetch("/jejakapi/api/logs", { method: "DELETE" });
+            if (!response.ok) {
+              throw new Error("HTTP " + response.status);
+            }
             loadLogs(1);
           } catch (error) {
             console.error("Error clearing logs:", error);
@@ -340,10 +360,15 @@
 
       async function toggleEnabled() {
         try {
-          await fetch("/jejakapi/api/toggle", { method: "POST" });
+          const response = await fetch("/jejakapi/api/toggle", { method: "POST" });
+          if (!response.ok) {
+            throw new Error("HTTP " + response.status);
+          }
+          const data = await response.json();
 
-          // Toggle monitoring state
-          isMonitoringEnabled = !isMonitoringEnabled;
+          // Sinkronkan status monitoring dengan respon server
+          isMonitoringEnabled =
+            typeof data.enabled === "boolean" ? data.enabled : !isMonitoringEnabled;
 
           // Update icon appearance
           updateToggleIcon();

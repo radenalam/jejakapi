@@ -426,7 +426,7 @@
           const pathParts = window.location.pathname.split("/");
           const logId = pathParts[pathParts.length - 1];
 
-          const response = await fetch(`/jejakapi/api/logs/${logId}`);
+          const response = await fetch(`/jejakapi/api/logs/${encodeURIComponent(logId)}`);
 
           if (!response.ok) {
             throw new Error("Log not found");
@@ -444,37 +444,37 @@
                 <div class="flex items-center justify-between mb-4">
                   <h1 class="text-2xl font-bold text-white">Request Details</h1>
                   <div class="flex items-center space-x-3">
-                    <span class="${methodClass} text-white px-3 py-1 rounded text-sm font-bold">${
+                    <span class="${methodClass} text-white px-3 py-1 rounded text-sm font-bold">${escapeHtml(
             log.method
-          }</span>
-                    <span class="${statusClass} text-white px-3 py-1 rounded text-sm font-bold">${
+          )}</span>
+                    <span class="${statusClass} text-white px-3 py-1 rounded text-sm font-bold">${escapeHtml(
             log.status_code
-          }</span>
+          )}</span>
                   </div>
                 </div>
                 
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
                   <div>
                     <span class="text-gray-400">URL:</span>
-                    <div class="text-white font-mono mt-1 break-all">${
+                    <div class="text-white font-mono mt-1 break-all">${escapeHtml(
                       log.url
-                    }</div>
+                    )}</div>
                   </div>
                   <div>
                     <span class="text-gray-400">Duration:</span>
-                    <div class="text-white mt-1">${formatDuration(
+                    <div class="text-white mt-1">${escapeHtml(formatDuration(
                       log.duration
-                    )}</div>
+                    ))}</div>
                   </div>
                   <div>
                     <span class="text-gray-400">Timestamp:</span>
-                    <div class="text-white mt-1">${formatTimestamp(
+                    <div class="text-white mt-1">${escapeHtml(formatTimestamp(
                       log.created_at
-                    )}</div>
+                    ))}</div>
                   </div>
                   <div>
                     <span class="text-gray-400">Client IP:</span>
-                    <div class="text-white mt-1">${log.ip || "N/A"}</div>
+                    <div class="text-white mt-1">${escapeHtml(log.ip || "N/A")}</div>
                   </div>
                 </div>
               </div>
@@ -589,15 +589,15 @@
                         </div>
                       </div>
                       <div class="p-3">
-                        <pre class="text-xs text-gray-300 whitespace-pre-wrap break-words">${
+                        <pre class="text-xs text-gray-300 whitespace-pre-wrap break-words">${escapeHtml(
                           query.sql
-                        }</pre>
+                        )}</pre>
                         ${
                           query.error
                             ? `
                         <div class="mt-2 pt-2 border-t border-red-600">
                           <div class="text-xs text-red-400 font-medium mb-1">Error:</div>
-                          <pre class="text-xs text-red-300 whitespace-pre-wrap">${query.error}</pre>
+                          <pre class="text-xs text-red-300 whitespace-pre-wrap">${escapeHtml(query.error)}</pre>
                         </div>
                         `
                             : ""
@@ -622,13 +622,13 @@
                   <div class="grid grid-cols-1 gap-4 text-sm">
                     <div>
                       <span class="text-gray-400">IP Address:</span>
-                      <div class="text-white mt-1">${log.ip || "N/A"}</div>
+                      <div class="text-white mt-1">${escapeHtml(log.ip || "N/A")}</div>
                     </div>
                     <div>
                       <span class="text-gray-400">User Agent:</span>
-                      <div class="text-white mt-1 break-all">${
+                      <div class="text-white mt-1 break-all">${escapeHtml(
                         log.user_agent || "N/A"
-                      }</div>
+                      )}</div>
                     </div>
                   </div>
                 </div>
@@ -647,7 +647,7 @@
           document.getElementById("log-detail-container").innerHTML = `
             <div class="text-center py-16">
               <div class="text-red-400 text-lg">Error loading log detail</div>
-              <p class="text-gray-500 mt-2">${error.message}</p>
+              <p class="text-gray-500 mt-2">${escapeHtml(error.message)}</p>
               <a href="/jejakapi/" class="inline-block mt-4 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition-colors">
                 ← Back to Logs
               </a>

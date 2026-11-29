@@ -1,27 +1,23 @@
 # JejakAPI
 
-JejakAPI adalah tools monitoring request dan response seperti Laravel Telescope untuk aplikasi Go dengan Fiber framework.
+JejakAPI adalah tools monitoring request, response, dan SQL query seperti Laravel Telescope untuk aplikasi Go dengan Fiber framework dan GORM.
 
 ## Features
 
-- 📊 Real-time monitoring request dan response
-- 🔍 Web interface untuk melihat history logs
-- 📝 Detail informasi request/response headers dan body
-- ⏱️ Durasi response time
-- 🎯 Filter berdasarkan method HTTP
-- 🗑️ Clear logs functionality
+- 📊 Real-time monitoring request, response, dan SQL queries (GORM)
+- 🔍 Web interface untuk melihat daftar dan detail log
+- 🔐 Penyamaran otomatis (*redaction*) header & field JSON sensitif (`Authorization`, `Cookie`, `password`, `token`, dll.)
+- 🛡️ Dukungan middleware autentikasi opsional untuk melindungi dashboard `/jejakapi`
+- ⏱️ Durasi response time dan eksekusi SQL query
+- 📏 Batas ukuran body otomatis (default 64 KiB) agar log tidak membebani database
+- 🗑️ Clear logs & toggle monitoring on/off secara thread-safe
 - 🔄 Auto-refresh logs
 
-
 ## Installation
-
-Install JejakAPI dengan perintah berikut:
 
 ```bash
 go get github.com/radenalam/jejakapi
 ```
-
-Lalu integrasikan dengan aplikasi Fiber Anda sesuai contoh di bawah.
 
 ## Usage
 
@@ -32,6 +28,7 @@ package main
 
 import (
     "github.com/gofiber/fiber/v2"
+    "github.com/gofiber/fiber/v2/middleware/basicauth"
     "github.com/radenalam/jejakapi"
     "gorm.io/gorm"
 )
@@ -40,7 +37,7 @@ func main() {
     app := fiber.New()
 
     // Setup database connection
-    db := setupDatabase() // your database setup
+    db := setupDatabase() // your GORM database setup
 
     // Initialize JejakAPI
     jejakAPI := jejakapi.New(db)
@@ -48,8 +45,12 @@ func main() {
     // Add middleware untuk monitoring (sebelum routes lain)
     app.Use(jejakAPI.Middleware())
 
-    // Setup routes untuk web interface
-    jejakAPI.SetupRoutes(app)
+    // Setup routes untuk web interface (disarankan menambahkan middleware auth di production)
+    jejakAPI.SetupRoutes(app, basicauth.New(basicauth.Config{
+        Users: map[string]string{
+            "admin": "change-me",
+        },
+    }))
 
     // Your application routes
     app.Get("/api/users", getUsersHandler)
@@ -59,87 +60,39 @@ func main() {
 }
 ```
 
+### Custom Configuration
+
+```go
+jejakAPI := jejakapi.NewWithConfig(db, jejakapi.Config{
+    ExcludePaths:       []string{"/jejakapi", "/health", "/metrics"},
+    RedactedHeaders:    []string{"authorization", "cookie", "x-custom-secret"},
+    RedactedBodyFields: []string{"password", "token", "secret"},
+    MaxBodySize:        32 * 1024, // 32 KiB
+})
+```
+
 ### Accessing Web Interface
 
 Setelah setup, Anda bisa mengakses web interface di:
 
-```
+```text
 http://localhost:3000/jejakapi
 ```
 
 ### API Endpoints
 
-JejakAPI menyediakan beberapa API endpoints:
-
-- `GET /jejakapi/api/logs` - Ambil list logs dengan pagination
-- `GET /jejakapi/api/logs/:id` - Detail log berdasarkan ID
+- `GET /jejakapi/api/status` - Ambil status aktif monitoring
+- `GET /jejakapi/api/logs` - Ambil list logs dengan pagination dan status monitoring
+- `GET /jejakapi/api/logs/:id` - Detail log berdasarkan UUID
 - `DELETE /jejakapi/api/logs` - Hapus semua logs
 - `POST /jejakapi/api/toggle` - Toggle monitoring on/off
 
-## Web Interface Features
+## Security & Performance Notes
 
-### Dashboard
+- Header sensitif (`Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, dll.) dan field JSON sensitif (`password`, `token`, `secret`, dll.) otomatis disamarkan menjadi `[REDACTED]` sebelum disimpan ke database.
+- Di lingkungan production, selalu lindungi rute `/jejakapi` dengan middleware autentikasi saat memanggil `jejakAPI.SetupRoutes(app, authMiddleware)`.
+- Ukuran request/response body dibatasi default 64 KiB dan penyimpanan log berjalan asynchronous.
 
-- List semua request logs dengan informasi:
-  - HTTP Method (GET, POST, PUT, DELETE, etc.)
-  - URL endpoint
-  - Status code dengan color coding
-  - Response time
-  - Timestamp
+## License
 
-### Log Details
-
-Klik pada log entry untuk melihat detail:
-
-- Request headers
-- Request body (jika ada)
-- Response headers
-- Response body (jika ada)
-- Client information (IP, User Agent)
-
-### Controls
-
-- **Toggle Monitoring**: Enable/disable logging
-- **Clear All Logs**: Hapus semua log entries
-- **Refresh**: Manual refresh logs
-- **Auto-refresh**: Otomatis refresh setiap 10 detik
-
-## Database Schema
-
-JejakAPI menggunakan table `request_logs` dengan structure:
-
-```sql
-CREATE TABLE request_logs (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    method VARCHAR(10) NOT NULL,
-    url VARCHAR(500) NOT NULL,
-    headers JSONB,
-    body TEXT,
-    status_code INTEGER NOT NULL,
-    response_headers JSONB,
-    response_body TEXT,
-    duration BIGINT NOT NULL, -- in microseconds
-    ip VARCHAR(45),
-    user_agent VARCHAR(500),
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-```
-
-
-## Performance Considerations
-
-- Logs disimpan secara asynchronous untuk tidak mempengaruhi response time
-- Gunakan index database untuk query yang lebih cepat
-- Pertimbangkan untuk membersihkan logs lama secara berkala
-- Untuk production, batasi ukuran response body yang disimpan
-
-## Todo / Future Enhancements
-
-- [ ] Filter berdasarkan status code
-- [ ] Search functionality
-- [ ] Export logs (JSON, CSV)
-- [ ] Retention policy untuk auto-cleanup logs lama
-- [ ] Alerting untuk error rates
-- [ ] Performance metrics dan charts
-- [ ] Authentication untuk web interface
-- [ ] Configuration file support
+MIT License — lihat [LICENSE](./LICENSE).
