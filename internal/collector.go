@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -13,11 +14,18 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+// DefaultMaxBodySize membatasi ukuran body request/response yang disimpan (64 KiB).
+const DefaultMaxBodySize = 64 * 1024
+
 // Collector bertanggung jawab untuk mengumpulkan dan menyimpan log request
 type Collector struct {
-	db           *gorm.DB
-	enabled      bool
-	excludePaths []string
+	db                 *gorm.DB
+	mu                 sync.RWMutex
+	enabled            bool
+	excludePaths       []string
+	redactedHeaders    map[string]struct{}
+	redactedBodyFields map[string]struct{}
+	maxBodySize        int
 }
 
 // NewCollector membuat instance baru dari Collector dengan SQL query monitoring
@@ -30,19 +38,23 @@ func NewCollector(db *gorm.DB) *Collector {
 			"/favicon.ico",
 			"/health",
 		},
+		redactedHeaders:    makeLookupSet(DefaultRedactedHeaders),
+		redactedBodyFields: makeLookupSet(DefaultRedactedBodyFields),
+		maxBodySize:        DefaultMaxBodySize,
 	}
 
 	// Setup SQL logger otomatis
 	collector.setupDefaultSQLLogger()
 
-	collector.AutoMigrate()
+	if err := collector.AutoMigrate(); err != nil {
+		log.Printf("jejakapi: auto-migrate failed: %v", err)
+	}
 
 	return collector
 }
 
 // setupDefaultSQLLogger mengatur default SQL logger untuk monitoring
 func (c *Collector) setupDefaultSQLLogger() {
-	// Buat default logger untuk SQL monitoring
 	newLogger := logger.New(
 		log.New(os.Stdout, "\r\n", log.LstdFlags), // io writer
 		logger.Config{
@@ -53,7 +65,6 @@ func (c *Collector) setupDefaultSQLLogger() {
 		},
 	)
 
-	// Setup custom SQL logger
 	c.SetupSQLLogger(newLogger)
 }
 
@@ -71,7 +82,7 @@ func (c *Collector) AutoMigrate() error {
 // Middleware adalah Fiber middleware untuk jejakapi
 func (c *Collector) Middleware() fiber.Handler {
 	return func(ctx *fiber.Ctx) error {
-		if !c.enabled {
+		if !c.IsEnabled() {
 			return ctx.Next()
 		}
 
@@ -82,27 +93,24 @@ func (c *Collector) Middleware() fiber.Handler {
 
 		start := time.Now()
 
-		// Siapkan slice untuk menampung SQL queries
-		var sqlQueries []SQLQuery
+		// Siapkan collector thread-safe untuk menampung SQL queries
+		sqlCollector := &SQLQueryCollector{}
+		ctx.SetUserContext(context.WithValue(ctx.UserContext(), SQLQueriesKey, sqlCollector))
 
-		// Tambahkan SQL queries ke context
-		ctx.SetUserContext(context.WithValue(ctx.UserContext(), SQLQueriesKey, &sqlQueries))
+		// Ambil konfigurasi redaction & batas body sekali per request
+		redactedHeaders, redactedBodyFields, maxBodySize := c.redactionConfig()
 
-		// Capture request body
-		var requestBody *string
-		if ctx.Body() != nil && len(ctx.Body()) > 0 {
-			body := string(ctx.Body())
-			requestBody = &body
-		}
+		// Capture request body (disamarkan & dibatasi ukurannya)
+		requestBody := sanitizeBody(ctx.Body(), maxBodySize, redactedBodyFields)
 
 		// Capture request headers
 		requestHeaders := make(map[string]interface{})
-		ctx.GetReqHeaders()
 		for key, values := range ctx.GetReqHeaders() {
 			if len(values) > 0 {
 				requestHeaders[key] = values[0]
 			}
 		}
+		requestHeaders = redactHeaders(requestHeaders, redactedHeaders)
 
 		// Continue to next handler
 		err := ctx.Next()
@@ -110,25 +118,22 @@ func (c *Collector) Middleware() fiber.Handler {
 		// Calculate duration
 		duration := time.Since(start).Microseconds()
 
-		// Capture response
-		var responseBody *string
-		if len(ctx.Response().Body()) > 0 {
-			body := string(ctx.Response().Body())
-			responseBody = &body
-		}
+		// Capture response body
+		responseBody := sanitizeBody(ctx.Response().Body(), maxBodySize, redactedBodyFields)
 
 		// Capture response headers
 		responseHeaders := make(map[string]interface{})
 		ctx.Response().Header.VisitAll(func(key, value []byte) {
 			responseHeaders[string(key)] = string(value)
 		})
+		responseHeaders = redactHeaders(responseHeaders, redactedHeaders)
 
 		// Create log entry
 		var sqlQueriesJSON JSON
-		if len(sqlQueries) > 0 {
-			sqlQueriesMap := make(map[string]interface{})
-			sqlQueriesMap["queries"] = sqlQueries
-			sqlQueriesJSON = JSON(sqlQueriesMap)
+		if queries := sqlCollector.Snapshot(); len(queries) > 0 {
+			sqlQueriesJSON = JSON{
+				"queries": queries,
+			}
 		}
 
 		logEntry := RequestLog{
@@ -155,8 +160,10 @@ func (c *Collector) Middleware() fiber.Handler {
 }
 
 // saveLog menyimpan log ke database
-func (c *Collector) saveLog(log RequestLog) {
-	c.db.Create(&log)
+func (c *Collector) saveLog(entry RequestLog) {
+	if err := c.db.Create(&entry).Error; err != nil {
+		log.Printf("jejakapi: failed to save request log: %v", err)
+	}
 }
 
 // GetLogs mengambil list log dengan pagination
@@ -181,11 +188,11 @@ func (c *Collector) GetLogs(page, limit int) ([]RequestLog, int64, error) {
 
 // GetLogByID mengambil log berdasarkan ID
 func (c *Collector) GetLogByID(id string) (*RequestLog, error) {
-	var log RequestLog
-	if err := c.db.Where("id = ?", id).First(&log).Error; err != nil {
+	var entry RequestLog
+	if err := c.db.Where("id = ?", id).First(&entry).Error; err != nil {
 		return nil, err
 	}
-	return &log, nil
+	return &entry, nil
 }
 
 // ClearLogs menghapus semua log
@@ -193,13 +200,61 @@ func (c *Collector) ClearLogs() error {
 	return c.db.Where("1 = 1").Delete(&RequestLog{}).Error
 }
 
-// SetEnabled mengaktifkan/menonaktifkan collector
+// IsEnabled mengembalikan status aktif monitoring secara thread-safe.
+func (c *Collector) IsEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.enabled
+}
+
+// SetEnabled mengaktifkan/menonaktifkan collector secara thread-safe.
 func (c *Collector) SetEnabled(enabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.enabled = enabled
+}
+
+// ToggleEnabled membalik status monitoring dan mengembalikan status terbaru.
+func (c *Collector) ToggleEnabled() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.enabled = !c.enabled
+	return c.enabled
+}
+
+func (c *Collector) redactionConfig() (map[string]struct{}, map[string]struct{}, int) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.redactedHeaders, c.redactedBodyFields, c.maxBodySize
+}
+
+// SetRedactedHeaders mengatur daftar header yang disamarkan (case-insensitive).
+// Kirim slice kosong/nil untuk menonaktifkan penyamaran header.
+func (c *Collector) SetRedactedHeaders(headers []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.redactedHeaders = makeLookupSet(headers)
+}
+
+// SetRedactedBodyFields mengatur daftar field JSON yang disamarkan (case-insensitive).
+// Kirim slice kosong/nil untuk menonaktifkan penyamaran body.
+func (c *Collector) SetRedactedBodyFields(fields []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.redactedBodyFields = makeLookupSet(fields)
+}
+
+// SetMaxBodySize mengatur batas maksimal ukuran body dalam byte (<= 0 berarti tanpa batas).
+func (c *Collector) SetMaxBodySize(maxBytes int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.maxBodySize = maxBytes
 }
 
 // shouldExcludePath memeriksa apakah path harus diexclude dari monitoring
 func (c *Collector) shouldExcludePath(path string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	for _, excludePath := range c.excludePaths {
 		if strings.HasPrefix(path, excludePath) {
 			return true
@@ -210,11 +265,20 @@ func (c *Collector) shouldExcludePath(path string) bool {
 
 // AddExcludePath menambahkan path ke exclude list
 func (c *Collector) AddExcludePath(path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, existing := range c.excludePaths {
+		if existing == path {
+			return
+		}
+	}
 	c.excludePaths = append(c.excludePaths, path)
 }
 
 // RemoveExcludePath menghapus path dari exclude list
 func (c *Collector) RemoveExcludePath(path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for i, excludePath := range c.excludePaths {
 		if excludePath == path {
 			c.excludePaths = append(c.excludePaths[:i], c.excludePaths[i+1:]...)
@@ -225,10 +289,18 @@ func (c *Collector) RemoveExcludePath(path string) {
 
 // SetExcludePaths mengatur semua exclude paths
 func (c *Collector) SetExcludePaths(paths []string) {
-	c.excludePaths = paths
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	copied := make([]string, len(paths))
+	copy(copied, paths)
+	c.excludePaths = copied
 }
 
-// GetExcludePaths mengambil semua exclude paths
+// GetExcludePaths mengambil salinan semua exclude paths
 func (c *Collector) GetExcludePaths() []string {
-	return c.excludePaths
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	copied := make([]string, len(c.excludePaths))
+	copy(copied, c.excludePaths)
+	return copied
 }
