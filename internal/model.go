@@ -24,7 +24,7 @@ type RequestLog struct {
 	Duration        int64     `json:"duration" gorm:"not null"` // in microseconds
 	IP              string    `json:"ip" gorm:"size:45"`
 	UserAgent       string    `json:"user_agent" gorm:"size:500"`
-	CreatedAt       time.Time `json:"created_at" gorm:"autoCreateTime"`
+	CreatedAt       time.Time `json:"created_at" gorm:"autoCreateTime;index"`
 }
 
 // BeforeCreate memastikan ID selalu terisi dengan UUID valid lintas database.

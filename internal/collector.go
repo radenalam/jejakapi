@@ -3,7 +3,6 @@ package internal
 import (
 	"context"
 	"log"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -17,61 +16,65 @@ import (
 // DefaultMaxBodySize membatasi ukuran body request/response yang disimpan (64 KiB).
 const DefaultMaxBodySize = 64 * 1024
 
+// dashboardPath adalah prefix web interface; selalu dikecualikan agar dashboard tidak mencatat dirinya sendiri.
+const dashboardPath = "/jejakapi"
+
 // Collector bertanggung jawab untuk mengumpulkan dan menyimpan log request
 type Collector struct {
-	db                 *gorm.DB
+	appDB  *gorm.DB // koneksi milik aplikasi, tempat SQL logger dipasang
+	db     *gorm.DB // sesi internal tanpa logger untuk membaca/menulis log
+	writer *logWriter
+
 	mu                 sync.RWMutex
 	enabled            bool
 	excludePaths       []string
 	redactedHeaders    map[string]struct{}
 	redactedBodyFields map[string]struct{}
 	maxBodySize        int
+	maxLogs            int
+	retention          time.Duration
 }
 
 // NewCollector membuat instance baru dari Collector dengan SQL query monitoring
 func NewCollector(db *gorm.DB) *Collector {
 	collector := &Collector{
-		db:      db,
+		appDB: db,
+		// Sesi terpisah: query internal JejakAPI tidak ikut tercetak di log aplikasi.
+		db: db.Session(&gorm.Session{
+			NewDB:   true,
+			Context: context.Background(),
+			Logger:  logger.Discard,
+		}),
 		enabled: true,
 		excludePaths: []string{
-			"/jejakapi",
+			dashboardPath,
 			"/favicon.ico",
 			"/health",
 		},
 		redactedHeaders:    makeLookupSet(DefaultRedactedHeaders),
-		redactedBodyFields: makeLookupSet(DefaultRedactedBodyFields),
+		redactedBodyFields: makeFieldSet(DefaultRedactedBodyFields),
 		maxBodySize:        DefaultMaxBodySize,
 	}
 
-	// Setup SQL logger otomatis
-	collector.setupDefaultSQLLogger()
+	// Bungkus logger milik aplikasi agar level dan output-nya tetap seperti semula
+	collector.SetupSQLLogger(db.Logger)
 
 	if err := collector.AutoMigrate(); err != nil {
 		log.Printf("jejakapi: auto-migrate failed: %v", err)
 	}
 
+	collector.writer = newLogWriter(collector.db, func() {
+		if err := collector.Prune(); err != nil {
+			log.Printf("jejakapi: failed to prune request logs: %v", err)
+		}
+	})
+
 	return collector
-}
-
-// setupDefaultSQLLogger mengatur default SQL logger untuk monitoring
-func (c *Collector) setupDefaultSQLLogger() {
-	newLogger := logger.New(
-		log.New(os.Stdout, "\r\n", log.LstdFlags), // io writer
-		logger.Config{
-			SlowThreshold:             time.Second, // Slow SQL threshold
-			LogLevel:                  logger.Info, // Log level
-			IgnoreRecordNotFoundError: true,        // Ignore ErrRecordNotFound error for logger
-			Colorful:                  false,       // Disable color
-		},
-	)
-
-	c.SetupSQLLogger(newLogger)
 }
 
 // SetupSQLLogger mengatur custom SQL logger untuk GORM
 func (c *Collector) SetupSQLLogger(baseLogger logger.Interface) {
-	customLogger := NewCustomSQLLogger(baseLogger)
-	c.db.Logger = customLogger
+	c.appDB.Logger = NewCustomSQLLogger(baseLogger)
 }
 
 // AutoMigrate membuat table jika belum ada
@@ -79,107 +82,170 @@ func (c *Collector) AutoMigrate() error {
 	return c.db.AutoMigrate(&RequestLog{})
 }
 
-// Middleware adalah Fiber middleware untuk jejakapi
+// Shutdown berhenti menerima log baru dan menunggu log yang masih antre selesai disimpan.
+func (c *Collector) Shutdown(ctx context.Context) error {
+	return c.writer.close(ctx)
+}
+
+// DroppedLogs mengembalikan jumlah log yang dibuang karena antrean penuh atau collector sudah ditutup.
+func (c *Collector) DroppedLogs() int64 {
+	return c.writer.dropped.Load()
+}
+
+// Middleware adalah Fiber middleware untuk jejakapi.
+//
+// Seperti middleware logger bawaan Fiber, error dari handler diteruskan ke ErrorHandler aplikasi
+// di sini agar status dan body yang tercatat sama dengan yang diterima client.
 func (c *Collector) Middleware() fiber.Handler {
 	return func(ctx *fiber.Ctx) error {
-		if !c.IsEnabled() {
-			return ctx.Next()
-		}
-
 		// Skip monitoring untuk exclude paths
-		if c.shouldExcludePath(ctx.Path()) {
+		if !c.IsEnabled() || c.shouldExcludePath(ctx.Path()) {
 			return ctx.Next()
 		}
 
 		start := time.Now()
 
-		// Siapkan collector thread-safe untuk menampung SQL queries
+		// Siapkan collector thread-safe untuk menampung SQL queries. Dipasang di kedua context
+		// agar db.WithContext(c.UserContext()) maupun db.WithContext(c.Context()) tertangkap.
 		sqlCollector := &SQLQueryCollector{}
 		ctx.SetUserContext(context.WithValue(ctx.UserContext(), SQLQueriesKey, sqlCollector))
+		ctx.Context().SetUserValue(SQLQueriesKey, sqlCollector)
 
 		// Ambil konfigurasi redaction & batas body sekali per request
 		redactedHeaders, redactedBodyFields, maxBodySize := c.redactionConfig()
 
-		// Capture request body (disamarkan & dibatasi ukurannya)
-		requestBody := sanitizeBody(ctx.Body(), maxBodySize, redactedBodyFields)
+		captureRequestBody := func() *string {
+			req := ctx.Request()
+			if req.IsBodyStream() {
+				return strPtr(streamPlaceholder)
+			}
+			return sanitizeBody(req.Body(), string(req.Header.ContentType()),
+				string(req.Header.Peek(fiber.HeaderContentEncoding)), maxBodySize, redactedBodyFields)
+		}
 
-		// Capture request headers (clone strings because Fiber reuses buffers after handler returns)
+		// Data request diambil sebelum handler berjalan karena handler dapat mengubahnya
+		entry := RequestLog{
+			ID:        uuid.New(),
+			Method:    limitText(ctx.Method(), 10),
+			URL:       limitText(redactURL(ctx.OriginalURL(), redactedBodyFields), 500),
+			IP:        limitText(ctx.IP(), 45),
+			UserAgent: limitText(ctx.Get(fiber.HeaderUserAgent), 500),
+		}
 		requestHeaders := make(map[string]interface{})
 		for key, values := range ctx.GetReqHeaders() {
-			if len(values) > 0 {
-				requestHeaders[strings.Clone(key)] = strings.Clone(values[0])
+			requestHeaders[cleanText(key)] = cleanText(strings.Join(values, ", "))
+		}
+		entry.Headers = JSON(redactHeaders(requestHeaders, redactedHeaders, redactedBodyFields))
+
+		// Membaca stream di sini akan menghabiskannya sebelum sampai ke handler
+		streamedRequest := ctx.Request().IsBodyStream()
+		if !streamedRequest {
+			entry.Body = captureRequestBody()
+		}
+
+		record := func(panicked bool) {
+			entry.Duration = time.Since(start).Microseconds()
+			entry.CreatedAt = time.Now()
+			if streamedRequest {
+				entry.Body = captureRequestBody()
+			}
+
+			if queries := sqlCollector.Snapshot(); len(queries) > 0 {
+				entry.SQLQueries = JSON{"queries": queries}
+			}
+
+			if panicked {
+				// Response final baru dibuat oleh middleware recover di luar middleware ini
+				entry.StatusCode = fiber.StatusInternalServerError
+				c.writer.enqueue(entry)
+				return
+			}
+
+			resp := ctx.Response()
+			entry.StatusCode = resp.StatusCode()
+			responseHeaders := make(map[string]interface{})
+			resp.Header.VisitAll(func(key, value []byte) {
+				responseHeaders[cleanText(string(key))] = cleanText(string(value))
+			})
+			entry.ResponseHeaders = JSON(redactHeaders(responseHeaders, redactedHeaders, redactedBodyFields))
+
+			if resp.IsBodyStream() {
+				// SSE, SendFile, dll.: membaca stream akan menahan response
+				entry.ResponseBody = strPtr(streamPlaceholder)
+			} else {
+				entry.ResponseBody = sanitizeBody(resp.Body(), string(resp.Header.ContentType()),
+					string(resp.Header.Peek(fiber.HeaderContentEncoding)), maxBodySize, redactedBodyFields)
+			}
+			c.writer.enqueue(entry)
+		}
+
+		// Tanpa recover() agar stack trace asli tetap utuh untuk middleware recover aplikasi
+		finished := false
+		defer func() {
+			if !finished {
+				record(true)
+			}
+		}()
+
+		if err := ctx.Next(); err != nil {
+			if handlerErr := ctx.App().ErrorHandler(ctx, err); handlerErr != nil {
+				_ = ctx.SendStatus(fiber.StatusInternalServerError)
 			}
 		}
-		requestHeaders = redactHeaders(requestHeaders, redactedHeaders)
+		finished = true
+		record(false)
 
-		// Continue to next handler
-		err := ctx.Next()
-
-		// Calculate duration
-		duration := time.Since(start).Microseconds()
-
-		// Capture response body
-		responseBody := sanitizeBody(ctx.Response().Body(), maxBodySize, redactedBodyFields)
-
-		// Capture response headers
-		responseHeaders := make(map[string]interface{})
-		ctx.Response().Header.VisitAll(func(key, value []byte) {
-			responseHeaders[string(key)] = string(value)
-		})
-		responseHeaders = redactHeaders(responseHeaders, redactedHeaders)
-
-		// Create log entry
-		var sqlQueriesJSON JSON
-		if queries := sqlCollector.Snapshot(); len(queries) > 0 {
-			sqlQueriesJSON = JSON{
-				"queries": queries,
-			}
-		}
-
-		logEntry := RequestLog{
-			ID:              uuid.New(),
-			Method:          strings.Clone(ctx.Method()),
-			URL:             strings.Clone(ctx.OriginalURL()),
-			Headers:         JSON(requestHeaders),
-			Body:            requestBody,
-			StatusCode:      ctx.Response().StatusCode(),
-			ResponseHeaders: JSON(responseHeaders),
-			ResponseBody:    responseBody,
-			SQLQueries:      sqlQueriesJSON,
-			Duration:        duration,
-			IP:              strings.Clone(ctx.IP()),
-			UserAgent:       strings.Clone(ctx.Get("User-Agent")),
-			CreatedAt:       time.Now(),
-		}
-
-		// Save to database (async)
-		go c.saveLog(logEntry)
-
-		return err
+		return nil
 	}
 }
 
-// saveLog menyimpan log ke database
-func (c *Collector) saveLog(entry RequestLog) {
-	if err := c.db.Create(&entry).Error; err != nil {
-		log.Printf("jejakapi: failed to save request log: %v", err)
+// LogFilter menyaring daftar log. Field kosong berarti tanpa filter.
+type LogFilter struct {
+	Method    string // mis. "GET"
+	Search    string // potongan URL, tidak membedakan huruf besar/kecil
+	StatusMin int    // inklusif
+	StatusMax int    // inklusif
+}
+
+var likeEscaper = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+
+func (f LogFilter) apply(tx *gorm.DB) *gorm.DB {
+	if f.Method != "" {
+		tx = tx.Where("method = ?", strings.ToUpper(f.Method))
 	}
+	if f.StatusMin > 0 {
+		tx = tx.Where("status_code >= ?", f.StatusMin)
+	}
+	if f.StatusMax > 0 {
+		tx = tx.Where("status_code <= ?", f.StatusMax)
+	}
+	if f.Search != "" {
+		tx = tx.Where("LOWER(url) LIKE ? ESCAPE '!'", "%"+likeEscaper.Replace(strings.ToLower(f.Search))+"%")
+	}
+	return tx
 }
 
 // GetLogs mengambil list log dengan pagination
 func (c *Collector) GetLogs(page, limit int) ([]RequestLog, int64, error) {
+	return c.FindLogs(LogFilter{}, page, limit)
+}
+
+// FindLogs mengambil list log sesuai filter dengan pagination
+func (c *Collector) FindLogs(filter LogFilter, page, limit int) ([]RequestLog, int64, error) {
 	var logs []RequestLog
 	var total int64
 
-	offset := (page - 1) * limit
-
-	// Count total
-	if err := c.db.Model(&RequestLog{}).Count(&total).Error; err != nil {
+	if err := filter.apply(c.db.Model(&RequestLog{})).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	// Get logs with pagination - hanya mengambil field yang diperlukan untuk list
-	if err := c.db.Select("id, method, url, status_code, duration, created_at").Order("created_at DESC").Offset(offset).Limit(limit).Find(&logs).Error; err != nil {
+	// Hanya mengambil field yang diperlukan untuk list
+	err := filter.apply(c.db.Select("id, method, url, status_code, duration, created_at")).
+		Order("created_at DESC, id DESC").
+		Offset((page - 1) * limit).
+		Limit(limit).
+		Find(&logs).Error
+	if err != nil {
 		return nil, 0, err
 	}
 
@@ -198,6 +264,41 @@ func (c *Collector) GetLogByID(id string) (*RequestLog, error) {
 // ClearLogs menghapus semua log
 func (c *Collector) ClearLogs() error {
 	return c.db.Where("1 = 1").Delete(&RequestLog{}).Error
+}
+
+// SetRetention mengatur pembersihan otomatis: maxLogs membatasi jumlah log dan maxAge membatasi umurnya.
+// Nilai <= 0 menonaktifkan batas terkait.
+func (c *Collector) SetRetention(maxLogs int, maxAge time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.maxLogs = maxLogs
+	c.retention = maxAge
+}
+
+// Prune menghapus log yang melewati batas SetRetention. Dijalankan otomatis setiap menit.
+func (c *Collector) Prune() error {
+	c.mu.RLock()
+	maxLogs, maxAge := c.maxLogs, c.retention
+	c.mu.RUnlock()
+
+	if maxAge > 0 {
+		if err := c.db.Where("created_at < ?", time.Now().Add(-maxAge)).Delete(&RequestLog{}).Error; err != nil {
+			return err
+		}
+	}
+	if maxLogs > 0 {
+		// Log terbaru yang berada di luar batas; log ini dan yang lebih lama dihapus
+		var oldest []RequestLog
+		err := c.db.Select("id, created_at").Order("created_at DESC, id DESC").
+			Offset(maxLogs).Limit(1).Find(&oldest).Error
+		if err != nil || len(oldest) == 0 {
+			return err
+		}
+		cutoff := oldest[0]
+		return c.db.Where("created_at < ? OR (created_at = ? AND id <= ?)", cutoff.CreatedAt, cutoff.CreatedAt, cutoff.ID).
+			Delete(&RequestLog{}).Error
+	}
+	return nil
 }
 
 // IsEnabled mengembalikan status aktif monitoring secara thread-safe.
@@ -236,12 +337,13 @@ func (c *Collector) SetRedactedHeaders(headers []string) {
 	c.redactedHeaders = makeLookupSet(headers)
 }
 
-// SetRedactedBodyFields mengatur daftar field JSON yang disamarkan (case-insensitive).
+// SetRedactedBodyFields mengatur daftar field body (JSON/form) dan parameter URL yang disamarkan.
+// Huruf besar/kecil, "_" dan "-" diabaikan.
 // Kirim slice kosong/nil untuk menonaktifkan penyamaran body.
 func (c *Collector) SetRedactedBodyFields(fields []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.redactedBodyFields = makeLookupSet(fields)
+	c.redactedBodyFields = makeFieldSet(fields)
 }
 
 // SetMaxBodySize mengatur batas maksimal ukuran body dalam byte (<= 0 berarti tanpa batas).
@@ -251,12 +353,30 @@ func (c *Collector) SetMaxBodySize(maxBytes int) {
 	c.maxBodySize = maxBytes
 }
 
+// matchExcludePath mencocokkan per segmen: "/health" mencakup "/health/live" tetapi tidak "/healthcare".
+// Akhiri dengan "*" untuk mencocokkan prefix apa pun, mis. "/internal-*".
+func matchExcludePath(path, pattern string) bool {
+	if pattern == "" {
+		return false
+	}
+	if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
+		return strings.HasPrefix(path, prefix)
+	}
+	if !strings.HasPrefix(path, pattern) {
+		return false
+	}
+	return len(path) == len(pattern) || strings.HasSuffix(pattern, "/") || path[len(pattern)] == '/'
+}
+
 // shouldExcludePath memeriksa apakah path harus diexclude dari monitoring
 func (c *Collector) shouldExcludePath(path string) bool {
+	if matchExcludePath(path, dashboardPath) {
+		return true
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, excludePath := range c.excludePaths {
-		if strings.HasPrefix(path, excludePath) {
+		if matchExcludePath(path, excludePath) {
 			return true
 		}
 	}

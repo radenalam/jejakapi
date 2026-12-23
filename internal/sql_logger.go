@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
@@ -53,6 +54,13 @@ type CustomSQLLogger struct {
 
 // NewCustomSQLLogger membuat instance baru dari CustomSQLLogger
 func NewCustomSQLLogger(baseLogger logger.Interface) *CustomSQLLogger {
+	if baseLogger == nil {
+		baseLogger = logger.Discard
+	}
+	// Hindari pembungkus bertumpuk yang mencatat query yang sama dua kali
+	if wrapped, ok := baseLogger.(*CustomSQLLogger); ok {
+		baseLogger = wrapped.Interface
+	}
 	return &CustomSQLLogger{
 		Interface: baseLogger,
 	}
@@ -65,40 +73,10 @@ func (l *CustomSQLLogger) LogMode(level logger.LogLevel) logger.Interface {
 	}
 }
 
-// Trace menangkap SQL query dan menyimpannya dalam context
-func (l *CustomSQLLogger) Trace(ctx context.Context, begin time.Time, fc func() (sql string, rowsAffected int64), err error) {
-	// Panggil logger asli terlebih dahulu
-	l.Interface.Trace(ctx, begin, fc, err)
-
-	if ctx == nil {
-		return
+// ParamsFilter meneruskan opsi logger asli (mis. ParameterizedQueries) yang tersembunyi oleh pembungkus ini.
+func (l *CustomSQLLogger) ParamsFilter(ctx context.Context, sql string, params ...interface{}) (string, []interface{}) {
+	if filter, ok := l.Interface.(gorm.ParamsFilter); ok {
+		return filter.ParamsFilter(ctx, sql, params...)
 	}
-
-	// Tangkap query info hanya jika context memiliki collector/slice target
-	collector, hasCollector := ctx.Value(SQLQueriesKey).(*SQLQueryCollector)
-	legacySlice, hasLegacy := ctx.Value(SQLQueriesKey).(*[]SQLQuery)
-	if !hasCollector && !hasLegacy {
-		return
-	}
-
-	sql, rows := fc()
-	duration := time.Since(begin)
-
-	query := SQLQuery{
-		SQL:      sql,
-		Duration: duration,
-		Rows:     rows,
-	}
-
-	if err != nil {
-		query.Error = err.Error()
-	}
-
-	if hasCollector && collector != nil {
-		collector.Add(query)
-		return
-	}
-	if hasLegacy && legacySlice != nil {
-		*legacySlice = append(*legacySlice, query)
-	}
+	return sql, params
 }
