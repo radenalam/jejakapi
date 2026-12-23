@@ -58,7 +58,7 @@ func TestRedactHeadersAndBody(t *testing.T) {
 		"Cookie":        "session=abc",
 		"Content-Type":  "application/json",
 	}
-	cleaned := redactHeaders(hdrs, makeLookupSet(DefaultRedactedHeaders))
+	cleaned := redactHeaders(hdrs, makeLookupSet(DefaultRedactedHeaders), makeFieldSet(DefaultRedactedBodyFields))
 	if cleaned["Authorization"] != redactedPlaceholder {
 		t.Errorf("Authorization was not redacted: %v", cleaned["Authorization"])
 	}
@@ -70,7 +70,7 @@ func TestRedactHeadersAndBody(t *testing.T) {
 	}
 
 	rawBody := []byte(`{"username":"alam","password":"secret","nested":{"access_token":"tok123","ok":true},"items":[{"api_key":"k1"}]}`)
-	sanitized := sanitizeBody(rawBody, DefaultMaxBodySize, makeLookupSet(DefaultRedactedBodyFields))
+	sanitized := sanitizeBody(rawBody, "application/json", "", DefaultMaxBodySize, makeFieldSet(DefaultRedactedBodyFields))
 	if sanitized == nil {
 		t.Fatal("sanitizeBody returned nil")
 	}
@@ -96,7 +96,7 @@ func TestRedactHeadersAndBody(t *testing.T) {
 
 	// Truncation check
 	longBody := []byte(strings.Repeat("a", 100))
-	truncated := sanitizeBody(longBody, 20, makeLookupSet(DefaultRedactedBodyFields))
+	truncated := sanitizeBody(longBody, "text/plain", "", 20, makeFieldSet(DefaultRedactedBodyFields))
 	if truncated == nil || !strings.HasSuffix(*truncated, "... [TRUNCATED]") {
 		t.Fatalf("expected truncated suffix, got: %v", truncated)
 	}

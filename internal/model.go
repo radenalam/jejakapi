@@ -21,10 +21,11 @@ type RequestLog struct {
 	ResponseHeaders JSON      `json:"response_headers" gorm:"type:jsonb"`
 	ResponseBody    *string   `json:"response_body,omitempty" gorm:"type:text"`
 	SQLQueries      JSON      `json:"sql_queries,omitempty" gorm:"type:jsonb"`
+	QueryCount      *int      `json:"query_count,omitempty"`    // nil untuk log dari versi sebelum kolom ini ada
 	Duration        int64     `json:"duration" gorm:"not null"` // in microseconds
 	IP              string    `json:"ip" gorm:"size:45"`
 	UserAgent       string    `json:"user_agent" gorm:"size:500"`
-	CreatedAt       time.Time `json:"created_at" gorm:"autoCreateTime"`
+	CreatedAt       time.Time `json:"created_at" gorm:"autoCreateTime;index"`
 }
 
 // BeforeCreate memastikan ID selalu terisi dengan UUID valid lintas database.
