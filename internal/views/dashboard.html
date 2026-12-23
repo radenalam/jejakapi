@@ -24,9 +24,21 @@
     </header>
 
     <main class="container">
+      <p id="message" class="message" role="alert" hidden></p>
+      <div id="paused" class="notice" hidden>
+        <span>Recording is paused. New requests are not being saved.</span>
+        <button id="resume-btn" type="button" class="btn btn-small">Resume recording</button>
+      </div>
+
       <form id="filters" class="filters" role="search">
-        <input id="filter-q" name="q" type="search" placeholder="Search URL" aria-label="Search URL" autocomplete="off" />
-        <select id="filter-method" name="method" aria-label="Method">
+        <select id="filter-range" aria-label="Time range">
+          <option value="1h">Last hour</option>
+          <option value="24h">Last 24 hours</option>
+          <option value="7d">Last 7 days</option>
+          <option value="30d">Last 30 days</option>
+          <option value="all">All time</option>
+        </select>
+        <select id="filter-method" aria-label="Method">
           <option value="">All methods</option>
           <option>GET</option>
           <option>POST</option>
@@ -36,18 +48,58 @@
           <option>HEAD</option>
           <option>OPTIONS</option>
         </select>
-        <select id="filter-status" name="status" aria-label="Status">
-          <option value="">All statuses</option>
-          <option value="error">Errors (4xx and 5xx)</option>
-          <option value="2xx">2xx</option>
-          <option value="3xx">3xx</option>
-          <option value="4xx">4xx</option>
-          <option value="5xx">5xx</option>
-        </select>
+        <input id="filter-q" type="search" placeholder="Search URL, e.g. /api/users" aria-label="Search URL" autocomplete="off" />
       </form>
 
-      <p id="message" class="message" role="status" hidden></p>
-      <div id="logs" class="log-list"><p class="empty">Loading logs…</p></div>
+      <section id="overview" aria-label="Overview">
+        <dl class="tiles">
+          <div class="tile"><dt>Requests</dt><dd id="tile-total">–</dd><dd id="tile-total-note" class="tile-note"></dd></div>
+          <div class="tile"><dt>Failed</dt><dd id="tile-failed">–</dd><dd id="tile-failed-note" class="tile-note"></dd></div>
+          <div class="tile"><dt>Average response</dt><dd id="tile-avg">–</dd><dd class="tile-note">per request</dd></div>
+          <div class="tile"><dt>Slowest response</dt><dd id="tile-max">–</dd><dd class="tile-note">single request</dd></div>
+        </dl>
+
+        <div class="card chart-card">
+          <div class="card-head">
+            <h2>Requests over time</h2>
+            <ul class="legend">
+              <li><span class="swatch fill-ok"></span>OK</li>
+              <li><span class="swatch fill-client"></span>Client error (4xx)</li>
+              <li><span class="swatch fill-server"></span>Server error (5xx)</li>
+            </ul>
+            <button id="chart-table-btn" type="button" class="btn btn-small" aria-pressed="false">Show table</button>
+          </div>
+          <div class="card-body">
+            <div id="chart-wrap" class="chart-wrap">
+              <div class="chart-axis" aria-hidden="true"><span id="axis-max"></span><span id="axis-mid"></span><span>0</span></div>
+              <div id="chart" class="chart" role="group" tabindex="0" aria-label="Requests over time. Use the left and right arrow keys to read each bar."></div>
+              <div id="chart-labels" class="chart-labels" aria-hidden="true"></div>
+              <div id="tooltip" class="tooltip" role="status" hidden></div>
+            </div>
+            <div id="chart-table" class="chart-table" hidden></div>
+          </div>
+        </div>
+      </section>
+
+      <div class="list-head">
+        <div id="status-tabs" class="tabs" role="group" aria-label="Filter by result">
+          <button type="button" class="btn" data-status="">All <span class="count"></span></button>
+          <button type="button" class="btn" data-status="ok"><span class="dot fill-ok" aria-hidden="true"></span>OK <span class="count"></span></button>
+          <button type="button" class="btn" data-status="4xx"><span class="dot fill-client" aria-hidden="true"></span>Client errors <span class="count"></span></button>
+          <button type="button" class="btn" data-status="5xx"><span class="dot fill-server" aria-hidden="true"></span>Server errors <span class="count"></span></button>
+        </div>
+        <select id="filter-sort" aria-label="Sort">
+          <option value="">Newest first</option>
+          <option value="slowest">Slowest first</option>
+        </select>
+      </div>
+
+      <div class="log-list">
+        <div id="log-columns" class="log-row log-columns" aria-hidden="true" hidden>
+          <span>Result</span><span>Method</span><span>URL</span><span>Queries</span><span>Duration</span><span>When</span>
+        </div>
+        <div id="logs"><p class="empty">Loading logs…</p></div>
+      </div>
 
       <nav id="pagination" class="pagination" aria-label="Pagination" hidden>
         <button id="prev-btn" type="button" class="btn">Previous</button>

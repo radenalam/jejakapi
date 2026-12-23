@@ -27,6 +27,9 @@ type Config struct {
 	MaxLogs int
 	// Retention menghapus otomatis log yang lebih tua dari durasi ini (0 berarti disimpan selamanya).
 	Retention time.Duration
+	// Username dan Password melindungi dashboard. Hanya dipakai oleh Install.
+	Username string
+	Password string
 }
 
 // JejakAPI adalah struct utama untuk tools monitoring

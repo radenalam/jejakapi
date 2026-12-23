@@ -33,10 +33,27 @@ type Collector struct {
 	maxBodySize        int
 	maxLogs            int
 	retention          time.Duration
+
+	migrationErr error
 }
 
 // NewCollector membuat instance baru dari Collector dengan SQL query monitoring
 func NewCollector(db *gorm.DB) *Collector {
+	collector := NewIdleCollector(db)
+	collector.enabled = true
+
+	// Bungkus logger milik aplikasi agar level dan output-nya tetap seperti semula
+	collector.SetupSQLLogger(db.Logger)
+
+	if err := collector.AutoMigrate(); err != nil {
+		collector.migrationErr = err
+		log.Printf("jejakapi: auto-migrate failed: %v", err)
+	}
+	return collector
+}
+
+// NewIdleCollector membuat Collector nonaktif tanpa menyentuh database maupun logger aplikasi.
+func NewIdleCollector(db *gorm.DB) *Collector {
 	collector := &Collector{
 		appDB: db,
 		// Sesi terpisah: query internal JejakAPI tidak ikut tercetak di log aplikasi.
@@ -45,7 +62,6 @@ func NewCollector(db *gorm.DB) *Collector {
 			Context: context.Background(),
 			Logger:  logger.Discard,
 		}),
-		enabled: true,
 		excludePaths: []string{
 			dashboardPath,
 			"/favicon.ico",
@@ -54,13 +70,6 @@ func NewCollector(db *gorm.DB) *Collector {
 		redactedHeaders:    makeLookupSet(DefaultRedactedHeaders),
 		redactedBodyFields: makeFieldSet(DefaultRedactedBodyFields),
 		maxBodySize:        DefaultMaxBodySize,
-	}
-
-	// Bungkus logger milik aplikasi agar level dan output-nya tetap seperti semula
-	collector.SetupSQLLogger(db.Logger)
-
-	if err := collector.AutoMigrate(); err != nil {
-		log.Printf("jejakapi: auto-migrate failed: %v", err)
 	}
 
 	collector.writer = newLogWriter(collector.db, func() {
@@ -75,6 +84,11 @@ func NewCollector(db *gorm.DB) *Collector {
 // SetupSQLLogger mengatur custom SQL logger untuk GORM
 func (c *Collector) SetupSQLLogger(baseLogger logger.Interface) {
 	c.appDB.Logger = NewCustomSQLLogger(baseLogger)
+}
+
+// MigrationError mengembalikan error saat menyiapkan tabel log, atau nil bila berhasil.
+func (c *Collector) MigrationError() error {
+	return c.migrationErr
 }
 
 // AutoMigrate membuat table jika belum ada
@@ -150,7 +164,10 @@ func (c *Collector) Middleware() fiber.Handler {
 				entry.Body = captureRequestBody()
 			}
 
-			if queries := sqlCollector.Snapshot(); len(queries) > 0 {
+			queries := sqlCollector.Snapshot()
+			queryCount := len(queries)
+			entry.QueryCount = &queryCount
+			if queryCount > 0 {
 				entry.SQLQueries = JSON{"queries": queries}
 			}
 
@@ -205,6 +222,7 @@ type LogFilter struct {
 	Search    string // potongan URL, tidak membedakan huruf besar/kecil
 	StatusMin int    // inklusif
 	StatusMax int    // inklusif
+	Since     time.Time
 }
 
 var likeEscaper = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
@@ -219,6 +237,9 @@ func (f LogFilter) apply(tx *gorm.DB) *gorm.DB {
 	if f.StatusMax > 0 {
 		tx = tx.Where("status_code <= ?", f.StatusMax)
 	}
+	if !f.Since.IsZero() {
+		tx = tx.Where("created_at >= ?", f.Since)
+	}
 	if f.Search != "" {
 		tx = tx.Where("LOWER(url) LIKE ? ESCAPE '!'", "%"+likeEscaper.Replace(strings.ToLower(f.Search))+"%")
 	}
@@ -227,11 +248,12 @@ func (f LogFilter) apply(tx *gorm.DB) *gorm.DB {
 
 // GetLogs mengambil list log dengan pagination
 func (c *Collector) GetLogs(page, limit int) ([]RequestLog, int64, error) {
-	return c.FindLogs(LogFilter{}, page, limit)
+	return c.FindLogs(LogFilter{}, false, page, limit)
 }
 
-// FindLogs mengambil list log sesuai filter dengan pagination
-func (c *Collector) FindLogs(filter LogFilter, page, limit int) ([]RequestLog, int64, error) {
+// FindLogs mengambil list log sesuai filter dengan pagination, diurutkan dari yang terbaru
+// atau dari yang paling lambat bila slowestFirst true.
+func (c *Collector) FindLogs(filter LogFilter, slowestFirst bool, page, limit int) ([]RequestLog, int64, error) {
 	var logs []RequestLog
 	var total int64
 
@@ -239,9 +261,14 @@ func (c *Collector) FindLogs(filter LogFilter, page, limit int) ([]RequestLog, i
 		return nil, 0, err
 	}
 
+	order := "created_at DESC, id DESC"
+	if slowestFirst {
+		order = "duration DESC, " + order
+	}
+
 	// Hanya mengambil field yang diperlukan untuk list
-	err := filter.apply(c.db.Select("id, method, url, status_code, duration, created_at")).
-		Order("created_at DESC, id DESC").
+	err := filter.apply(c.db.Select("id, method, url, status_code, duration, query_count, created_at")).
+		Order(order).
 		Offset((page - 1) * limit).
 		Limit(limit).
 		Find(&logs).Error

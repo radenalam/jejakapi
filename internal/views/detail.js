@@ -57,7 +57,7 @@ function viewer(raw) {
   return el(
     "div",
     {},
-    el("div", { class: "viewer-tools" }, button("Expand all", () => setAll(true)), button("Collapse all", () => setAll(false)), rawButton),
+    el("div", { class: "viewer-tools" }, button("Expand all", () => setAll(true)), button("Collapse all", () => setAll(false)), rawButton, copyButton("Copy", text)),
     el("div", { class: "viewer" }, tree, source)
   );
 }
@@ -81,9 +81,42 @@ function messageCard(title, body, headers) {
   );
 }
 
+// Durasi query disimpan dalam nanodetik; tampilan memakai mikrodetik
+function queryTime(query) {
+  return (query.duration || 0) / 1000;
+}
+
+// repeatedQueries mencari query yang sama kecuali nilainya, tanda umum masalah N+1
+function repeatedQueries(queries) {
+  const counts = new Map();
+  for (const { sql } of queries) {
+    // SQLite menulis nilai dengan kutip ganda, sama seperti nama kolom di PostgreSQL, jadi hanya yang setelah "=" dianggap nilai
+    const shape = sql
+      .replace(/'(?:[^']|'')*'/g, "?")
+      .replace(/=\s*"[^"]*"(?!\.)/g, "= ?")
+      .replace(/\b\d+(?:\.\d+)?\b/g, "?");
+    counts.set(shape, (counts.get(shape) || 0) + 1);
+  }
+  return [...counts].filter(([, count]) => count >= 3).sort((a, b) => b[1] - a[1]);
+}
+
 function queriesCard(queries) {
-  // Durasi query disimpan dalam nanodetik
-  const total = queries.reduce((sum, query) => sum + (query.duration || 0), 0) / 1000;
+  if (queries.length === 0) {
+    return el(
+      "section",
+      { class: "card" },
+      el("div", { class: "card-head" }, el("h2", {}, "Database queries")),
+      el(
+        "p",
+        { class: "card-body empty-inline" },
+        "None captured. If this endpoint uses the database, pass the request context to GORM: ",
+        el("code", {}, "db.WithContext(c.UserContext())")
+      )
+    );
+  }
+
+  const times = queries.map(queryTime);
+  const slowest = Math.max(...times);
   return el(
     "section",
     { class: "card" },
@@ -91,7 +124,15 @@ function queriesCard(queries) {
       "div",
       { class: "card-head" },
       el("h2", {}, `Database queries (${queries.length})`),
-      el("span", { class: "tone-muted" }, formatDuration(total) + " total")
+      el("span", { class: "tone-muted" }, formatDuration(times.reduce((sum, time) => sum + time, 0)) + " total")
+    ),
+    ...repeatedQueries(queries).map(([shape, count]) =>
+      el(
+        "div",
+        { class: "hint hint-warning" },
+        `The same query ran ${count} times. Loading the rows in one query (for example with Preload) is usually faster.`,
+        el("pre", { class: "tone-muted" }, shape)
+      )
     ),
     ...queries.map((query, index) =>
       el(
@@ -101,10 +142,11 @@ function queriesCard(queries) {
           "div",
           { class: "query-meta" },
           el("span", {}, "#" + (index + 1)),
-          el("span", {}, formatDuration((query.duration || 0) / 1000)),
-          el("span", {}, query.rows_affected >= 0 ? query.rows_affected + (query.rows_affected === 1 ? " row" : " rows") : "rows unknown"),
+          el("span", {}, formatDuration(times[index])),
+          el("span", {}, query.rows_affected >= 0 ? plural(query.rows_affected, "row") : "rows unknown"),
           query.error ? el("span", { class: "tone-red" }, "Failed") : null
         ),
+        meter(times[index], slowest),
         el("pre", {}, query.sql),
         query.error ? el("pre", { class: "query-error" }, query.error) : null
       )
@@ -114,6 +156,78 @@ function queriesCard(queries) {
 
 function fact(name, value) {
   return el("div", {}, el("dt", {}, name), el("dd", {}, value || "Unknown"));
+}
+
+function headline(log, queries) {
+  const outcome = log.status_code >= 500 ? "Failed on the server" : log.status_code >= 400 ? "Rejected" : log.status_code >= 300 ? "Redirected" : "Succeeded";
+  const database = queries.length ? ` and ran ${plural(queries.length, "database query")}` : "";
+  return `${outcome} with ${log.status_code} ${statusText(log.status_code)}. It took ${formatDuration(log.duration)}${database}.`;
+}
+
+function timing(log, queries) {
+  const database = Math.min(log.duration, queries.reduce((sum, query) => sum + queryTime(query), 0));
+  if (!database) return null;
+  const parts = [
+    ["fill-db", "Database", database],
+    ["fill-app", "App code and everything else", log.duration - database],
+  ];
+  return el(
+    "div",
+    { class: "timing" },
+    el(
+      "div",
+      { class: "timing-bar", "aria-hidden": "true" },
+      ...parts.map(([fill, , time]) => {
+        const part = el("span", { class: fill });
+        part.style.width = (time / log.duration) * 100 + "%";
+        return part;
+      })
+    ),
+    el("ul", { class: "legend" }, ...parts.map(([fill, label, time]) => el("li", {}, el("span", { class: "swatch " + fill }), `${label}: ${formatDuration(time)}`)))
+  );
+}
+
+const SKIPPED_HEADERS = ["host", "content-length", "accept-encoding", "connection"];
+
+function toCurl(log) {
+  const quote = (text) => "'" + String(text).replace(/'/g, "'\\''") + "'";
+  const contentType = String((log.headers || {})["Content-Type"] || "");
+  // Body yang hanya disimpan sebagai ringkasan atau terpotong tidak dapat dikirim ulang
+  const partial = log.body && (/^\[(BINARY|STREAM|COMPRESSED|MULTIPART)\b/.test(log.body) || log.body.endsWith("[TRUNCATED]") || contentType.startsWith("multipart/"));
+
+  const lines = [`curl -X ${quote(log.method)} ${quote(location.origin + log.url)}`];
+  for (const [name, value] of Object.entries(log.headers || {})) {
+    const skip = SKIPPED_HEADERS.includes(name.toLowerCase()) || (partial && name.toLowerCase() === "content-type");
+    if (!skip) lines.push(`-H ${quote(name + ": " + value)}`);
+  }
+  if (log.body && !partial) lines.push(`--data-raw ${quote(log.body)}`);
+  return lines.join(" \\\n  ") + (partial ? "\n# The request body was not stored in full, so it is left out." : "");
+}
+
+async function copyText(text) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text);
+  // Clipboard API hanya tersedia di HTTPS atau localhost
+  const area = el("textarea", { class: "copy-area", readonly: "" });
+  area.value = text;
+  document.body.append(area);
+  area.select();
+  const copied = document.execCommand("copy");
+  area.remove();
+  if (!copied) throw new Error("copy failed");
+}
+
+function copyButton(label, text) {
+  const button = el("button", { type: "button", class: "btn btn-small" }, label);
+  button.addEventListener("click", async () => {
+    try {
+      await copyText(text);
+      button.textContent = "Copied";
+    } catch {
+      button.textContent = "Could not copy";
+    }
+    setTimeout(() => (button.textContent = label), 2000);
+  });
+  return button;
 }
 
 async function loadDetail() {
@@ -129,20 +243,25 @@ async function loadDetail() {
         el(
           "div",
           { class: "card-head" },
-          el("div", { class: "summary" }, methodLabel(log.method), el("span", { class: "summary-url" }, log.url), statusLabel(log.status_code))
+          el("div", { class: "summary" }, statusLabel(log.status_code), methodLabel(log.method), el("span", { class: "summary-url" }, log.url)),
+          copyButton("Copy as cURL", toCurl(log))
         ),
+        el(
+          "div",
+          { class: "card-body" },
+          el("p", { class: "headline" }, headline(log, queries))
+        ),
+        timing(log, queries),
         el(
           "dl",
           { class: "facts card-body" },
-          fact("Duration", formatDuration(log.duration)),
-          fact("Time", formatTimestamp(log.created_at)),
+          fact("Time", formatTimestamp(log.created_at) + " (" + formatAge(log.created_at) + ")"),
           fact("Client IP", log.ip),
           fact("User agent", log.user_agent)
         )
       ),
-      messageCard("Request", log.body, log.headers),
-      messageCard("Response", log.response_body, log.response_headers),
-      ...(queries.length ? [queriesCard(queries)] : [])
+      el("div", { class: "exchange" }, messageCard("Request", log.body, log.headers), messageCard("Response", log.response_body, log.response_headers)),
+      queriesCard(queries)
     );
   } catch (error) {
     container.replaceChildren(el("p", { class: "message", role: "alert" }, "Could not load this log: " + error.message));

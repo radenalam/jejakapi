@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
@@ -44,6 +45,7 @@ func (h *WebHandler) SetupRoutes(app *fiber.App, middlewares ...fiber.Handler) {
 	// API endpoints
 	api := jejakapi.Group("/api")
 	api.Get("/status", h.getStatus)
+	api.Get("/stats", h.getStats)
 	api.Get("/logs", h.getLogs)
 	api.Get("/logs/:id", h.getLogByID)
 	api.Delete("/logs", h.clearLogs)
@@ -97,11 +99,14 @@ func (h *WebHandler) asset(c *fiber.Ctx) error {
 	}
 }
 
-// parseStatusFilter menerima kode persis ("404"), kelas ("4xx"), atau "error" (>= 400).
+// parseStatusFilter menerima kode persis ("404"), kelas ("4xx"), "ok" (< 400), atau "error" (>= 400).
 func parseStatusFilter(value string) (lowest, highest int, ok bool) {
 	value = strings.ToLower(strings.TrimSpace(value))
 	if value == "" {
 		return 0, 0, true
+	}
+	if value == "ok" {
+		return 0, 399, true
 	}
 	if value == "error" {
 		return 400, 0, true
@@ -125,6 +130,43 @@ func (h *WebHandler) getStatus(c *fiber.Ctx) error {
 	})
 }
 
+// parseLogFilter membaca filter dari query string. problem berisi pesan bila ada nilai yang tidak valid.
+func parseLogFilter(c *fiber.Ctx) (filter LogFilter, problem string) {
+	statusMin, statusMax, ok := parseStatusFilter(c.Query("status"))
+	if !ok {
+		return filter, "Invalid status filter, use e.g. 404, 4xx, ok, or error"
+	}
+	filter = LogFilter{
+		Method:    c.Query("method"),
+		Search:    c.Query("q"),
+		StatusMin: statusMin,
+		StatusMax: statusMax,
+	}
+	if name := c.Query("range"); name != "" && name != "all" {
+		r, ok := timeRanges[name]
+		if !ok {
+			return filter, "Invalid range, use 1h, 24h, 7d, 30d, or all"
+		}
+		filter.Since = r.start(time.Now())
+	}
+	return filter, ""
+}
+
+// getStats mengembalikan ringkasan log dan data grafik
+func (h *WebHandler) getStats(c *fiber.Ctx) error {
+	filter, problem := parseLogFilter(c)
+	if problem != "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": problem})
+	}
+	stats, err := h.collector.GetStats(filter, c.Query("range"))
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"error": "Failed to fetch stats",
+		})
+	}
+	return c.JSON(stats)
+}
+
 // getLogs mengembalikan list log dalam format JSON
 func (h *WebHandler) getLogs(c *fiber.Ctx) error {
 	page, _ := strconv.Atoi(c.Query("page", "1"))
@@ -137,19 +179,12 @@ func (h *WebHandler) getLogs(c *fiber.Ctx) error {
 		limit = 20
 	}
 
-	statusMin, statusMax, ok := parseStatusFilter(c.Query("status"))
-	if !ok {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"error": "Invalid status filter, use e.g. 404, 4xx, or error",
-		})
+	filter, problem := parseLogFilter(c)
+	if problem != "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": problem})
 	}
 
-	logs, total, err := h.collector.FindLogs(LogFilter{
-		Method:    c.Query("method"),
-		Search:    c.Query("q"),
-		StatusMin: statusMin,
-		StatusMax: statusMax,
-	}, page, limit)
+	logs, total, err := h.collector.FindLogs(filter, c.Query("sort") == "slowest", page, limit)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "Failed to fetch logs",
